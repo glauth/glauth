@@ -412,6 +412,20 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	// finally, validate user's pw
 
 	// check app passwords first
+	if user.PassAppBcryptSHA256 != nil {
+		for index, appPw := range user.PassAppBcryptSHA256 {
+			decoded, err := hex.DecodeString(appPw)
+			if err != nil {
+				h.GetLog().Info().Str("incorrect stored hash", "(omitted)").Msg("invalid app credentials")
+			} else {
+				if compareBcryptSHA256(decoded, untouchedBindSimplePw) == nil {
+					stats.Frontend.Add("bind_successes", 1)
+					h.GetLog().Info().Int("index", index).Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind success using app pw")
+					return ldap.LDAPResultSuccess, nil
+				}
+			}
+		}
+	}
 	if user.PassAppBcrypt != nil {
 		for index, appPw := range user.PassAppBcrypt {
 			decoded, err := hex.DecodeString(appPw)
@@ -460,7 +474,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	// Reaching this point without a configured primary password verifier must
 	// not be treated as successful authentication. App-password matches and
 	// custom authentication return above when they succeed.
-	if user.PassBcrypt == "" && user.PassSHA256 == "" {
+	if user.PassBcrypt == "" && user.PassBcryptSHA256 == "" && user.PassSHA256 == "" {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
 		l.maybePutInTimeout(ctx, h, conn, true)
 		return ldap.LDAPResultInvalidCredentials, nil
@@ -474,6 +488,18 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 			return ldap.LDAPResultInvalidCredentials, nil
 		}
 		if bcrypt.CompareHashAndPassword(decoded, []byte(bindSimplePw)) != nil {
+			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
+			l.maybePutInTimeout(ctx, h, conn, true)
+			return ldap.LDAPResultInvalidCredentials, nil
+		}
+	}
+	if user.PassBcryptSHA256 != "" {
+		decoded, err := hex.DecodeString(user.PassBcryptSHA256)
+		if err != nil {
+			h.GetLog().Info().Str("incorrect stored hash", "(omitted)").Msg("invalid credentials")
+			return ldap.LDAPResultInvalidCredentials, nil
+		}
+		if compareBcryptSHA256(decoded, bindSimplePw) != nil {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
 			l.maybePutInTimeout(ctx, h, conn, true)
 			return ldap.LDAPResultInvalidCredentials, nil

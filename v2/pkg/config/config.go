@@ -95,9 +95,16 @@ type (
 		OtherGroups   []int
 		PassSHA256    string
 		PassBcrypt    string
-		PassAppSHA256 []string
-		PassAppBcrypt []string
-		PassAppCustom UserAuthenticator `toml:"-"`
+		// PassBcryptSHA256 stores a bcrypt hash computed over the
+		// bcrypt_sha256 pre-hash (SHA-256 -> base64) of the password,
+		// avoiding bcrypt's silent 72-byte truncation (issue #297).
+		PassBcryptSHA256 string
+		PassAppSHA256    []string
+		PassAppBcrypt    []string
+		// PassAppBcryptSHA256 holds app passwords hashed with the
+		// bcrypt_sha256 scheme (issue #297).
+		PassAppBcryptSHA256 []string
+		PassAppCustom       UserAuthenticator `toml:"-"`
 		PrimaryGroup  int
 		Capabilities  []Capability
 		SSHKeys       []string
