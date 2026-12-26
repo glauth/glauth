@@ -81,6 +81,9 @@ type (
 		PruneSourceTableEvery time.Duration
 		PruneSourcesOlderThan time.Duration
 		LegacyVersion         int
+		// Largest request, in bytes, before and after login. 0 is the default, -1 no limit.
+		MaxRequestSize              int64
+		MaxRequestSizeAuthenticated int64
 	}
 
 	Capability struct {

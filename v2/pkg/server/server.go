@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -99,6 +100,9 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 	// configure the backends
 	s.l = ldap.NewServer()
 	s.l.EnforceLDAP = true
+	// The defaults are those of OpenLDAP
+	s.l.MaxRequestSize = cmp.Or(s.c.Behaviors.MaxRequestSize, 256<<10)
+	s.l.MaxRequestSizeAuthenticated = cmp.Or(s.c.Behaviors.MaxRequestSizeAuthenticated, 4<<20)
 
 	if tlsConfig := options.StartTLSConfig; tlsConfig != nil {
 		s.l.TLSConfig = tlsConfig
