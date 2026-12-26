@@ -152,7 +152,6 @@ func parseConfigFile(configFileLocation string, args map[string]interface{}) (*c
 			if err != nil {
 				return cfg, err
 			}
-			fmt.Println(destbuf.String())
 			merged := config.Config{}
 			if _, err = toml.Decode(destbuf.String(), &merged); err != nil {
 				return cfg, err
