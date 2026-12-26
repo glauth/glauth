@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/trace"
@@ -27,6 +28,8 @@ import (
 	"github.com/glauth/ldap"
 	"github.com/pquerna/otp/totp"
 	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 )
 
 var configattributematcher = regexp.MustCompile(`(?i)\((?P<attribute>[a-zA-Z0-9]+)\s*=\s*(?P<value>.*)\)`)
@@ -54,6 +57,110 @@ var identityAttributes = map[string]bool{
 	"samaccountname":    false,
 	"mail":              true,
 	"userprincipalname": true,
+
+	// The same attributes under their other schema names and their OIDs, which
+	// a directory server accepts in a DN just as well.
+	"commonname":                false,
+	"2.5.4.3":                   false,
+	"userid":                    false,
+	"0.9.2342.19200300.100.1.1": false,
+	"1.2.840.113556.1.4.221":    false,
+	"rfc822mailbox":             true,
+	"0.9.2342.19200300.100.1.3": true,
+	"1.2.840.113556.1.4.656":    true,
+}
+
+// attributeName matches an attribute written by name rather than by OID.
+var attributeName = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+
+// rdnAttribute canonicalizes the attribute of a lowercased AVA.
+func rdnAttribute(attr string) string {
+	return strings.TrimPrefix(strings.TrimSpace(attr), "oid.")
+}
+
+// identityAttributesFor returns identityAttributes plus the backend's own
+// naming attributes, which are identities for that backend.
+func identityAttributesFor(backend *config.Backend) map[string]bool {
+	identity := make(map[string]bool, len(identityAttributes)+len(backend.NameFormatAsArray))
+	for attr, byMail := range identityAttributes {
+		identity[attr] = byMail
+	}
+	for _, nameFormat := range backend.NameFormatAsArray {
+		// Never let configuration downgrade an address attribute to a name
+		// one: nameformat = "mail" must still resolve against mail.
+		attr := strings.ToLower(strings.TrimSpace(nameFormat))
+		if _, known := identity[attr]; !known && attr != "" {
+			identity[attr] = false
+		}
+	}
+	return identity
+}
+
+// normalizeName prepares a value the way directory servers do before they
+// compare names (RFC 4518): compatibility characters are folded, invisible ones
+// dropped, case folded (so that a sharp s equals "ss"), and surrounding or
+// repeated spaces insignificant.
+//
+// ponytail: only the bind DN is normalized. A local record whose own name has
+// repeated spaces, compatibility characters or a sharp s matches just its exact
+// spelling.
+func normalizeName(value string) string {
+	value = strings.Map(func(r rune) rune {
+		switch {
+		case unicode.IsSpace(r):
+			return ' '
+		case unicode.In(r, unicode.Cc, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point),
+			r == '\u1806', r == '\ufffc': // Mongolian soft hyphen, object replacement
+			return -1
+		}
+		return r
+	}, norm.NFKC.String(value))
+	// Folding can leave a decomposed sequence behind.
+	value = norm.NFKC.String(cases.Fold().String(value))
+	return strings.Join(strings.Fields(value), " ")
+}
+
+// unresolvableBindName reports whether a bind names its user in a form we
+// cannot look up, while a directory server might: finding no local record then
+// says nothing about whether one exists (GHSA-6mh5-4wwv-wqrx).
+//
+// That covers Active Directory's display names, SIDs, GUIDs and canonical
+// names, quoted values and ";" separators from before RFC 4514, attributes
+// given by an OID we do not know, and hexstrings we do not decode.
+func unresolvableBindName(backend *config.Backend, bindDN string) bool {
+	if bindDN == "" {
+		return false // anonymous: there is no user to look up
+	}
+	if emailmatcher.MatchString(normalizeName(bindDN)) || !strings.Contains(bindDN, "=") {
+		// An address or a DOMAIN\user logon name can be looked up. A "/" belongs
+		// in neither, but does in a canonical name.
+		return strings.Contains(bindDN, "/") || !strings.ContainsAny(bindDN, "@\\")
+	}
+
+	rdn := firstRDN(strings.ToLower(bindDN))
+	for i := 0; i < len(rdn); i++ {
+		switch rdn[i] {
+		case '\\':
+			i++
+		case '"', ';':
+			return true
+		}
+	}
+
+	identity := identityAttributesFor(backend)
+	for _, ava := range splitAVAs(rdn) {
+		attr, value, hasValue := strings.Cut(ava, "=")
+		attr = rdnAttribute(attr)
+		if _, known := identity[attr]; !hasValue || (!known && !attributeName.MatchString(attr)) {
+			return true
+		}
+		if rest, isHex := strings.CutPrefix(strings.TrimSpace(value), "#"); isHex {
+			if _, ok := decodeBERString(rest); !ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // firstRDN returns the leading relative DN of a distinguished name, honouring
@@ -232,48 +339,39 @@ func bindDNCandidates(backend *config.Backend, bindDN string) []bindDNCandidate 
 	var candidates []bindDNCandidate
 	seen := make(map[bindDNCandidate]bool)
 	add := func(name string, byUPN bool) {
-		if name == "" {
-			return
-		}
-		c := bindDNCandidate{name: name, byUPN: byUPN}
-		if !seen[c] {
-			seen[c] = true
-			candidates = append(candidates, c)
+		// The value as written, then as a directory server would compare it.
+		for _, name := range []string{name, normalizeName(name)} {
+			c := bindDNCandidate{name: name, byUPN: byUPN}
+			if name != "" && !seen[c] {
+				seen[c] = true
+				candidates = append(candidates, c)
+			}
 		}
 	}
 
 	// The whole DN is an address: an AD-style UPN bind. Match it against mail,
 	// as the backend does, and against name, for a record named by its address.
-	if emailmatcher.MatchString(lowerBindDN) {
+	if emailmatcher.MatchString(normalizeName(lowerBindDN)) {
 		add(lowerBindDN, true)
 		add(lowerBindDN, false)
 		return candidates
 	}
 
-	// DOMAIN\user, which Active Directory accepts. Carrying none of "=", ","
-	// or "+" rules out a distinguished name.
-	if !strings.ContainsAny(lowerBindDN, "=,+") {
+	// DOMAIN\user, which Active Directory accepts. Carrying no "=" rules out a
+	// distinguished name.
+	if !strings.Contains(lowerBindDN, "=") {
 		if i := strings.LastIndex(lowerBindDN, "\\"); i >= 0 {
 			add(lowerBindDN[i+1:], false)
 		}
 		add(lowerBindDN, false)
+		// An address emailmatcher is too strict for, such as a non-ASCII one.
+		if strings.Contains(lowerBindDN, "@") {
+			add(lowerBindDN, true)
+		}
 		return candidates
 	}
 
-	// A backend's own naming attributes are identities for that backend.
-	identity := make(map[string]bool, len(identityAttributes)+len(backend.NameFormatAsArray))
-	for attr, byMail := range identityAttributes {
-		identity[attr] = byMail
-	}
-	for _, nameFormat := range backend.NameFormatAsArray {
-		// Never let configuration downgrade an address attribute to a name
-		// one: nameformat = "mail" must still resolve against mail.
-		attr := strings.ToLower(strings.TrimSpace(nameFormat))
-		if _, known := identity[attr]; !known && attr != "" {
-			identity[attr] = false
-		}
-	}
-
+	identity := identityAttributesFor(backend)
 	baseDN := strings.ToLower("," + backend.BaseDN)
 	for _, ava := range splitAVAs(firstRDN(strings.TrimSuffix(lowerBindDN, baseDN))) {
 		attr, value, hasValue := strings.Cut(ava, "=")
@@ -281,14 +379,15 @@ func bindDNCandidates(backend *config.Backend, bindDN string) []bindDNCandidate 
 			add(unescapeRDNValue(ava), false)
 			continue
 		}
-		byMail, isIdentity := identity[strings.TrimSpace(attr)]
+		byMail, isIdentity := identity[rdnAttribute(attr)]
 		if !isIdentity {
 			continue
 		}
-		value = decodeRDNValue(value)
+		// Unescaped spaces around the value are not part of it.
+		value = decodeRDNValue(strings.TrimLeft(value, " "))
 		add(value, byMail)
 		// A naming attribute may still hold an address.
-		if !byMail && emailmatcher.MatchString(value) {
+		if !byMail && emailmatcher.MatchString(normalizeName(value)) {
 			add(value, true)
 		}
 	}

@@ -157,6 +157,18 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 			return ldap.LDAPResultOperationsError, nil
 		}
 
+		if !found && h.backend.RequireLocalRecord && bindDN != "" {
+			h.log.Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("No local record for bind DN: refusing bind, as requirelocalrecord is set")
+			return ldap.LDAPResultInvalidCredentials, nil
+		}
+
+		if !found && h.hasOverlay() && unresolvableBindName(&h.backend, bindDN) {
+			// The upstream may know who this is, but we cannot tell whether we
+			// hold a record for them: refuse rather than waive its checks.
+			h.log.Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind name cannot be matched to local records: refusing bind")
+			return ldap.LDAPResultInvalidCredentials, nil
+		}
+
 		if !found {
 			// No local record: this user's second factor, if any, is the
 			// upstream server's business. Logged because it waives our checks.
@@ -205,6 +217,12 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 	stats.Frontend.Add("bind_successes", 1)
 	h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("bind success")
 	return ldap.LDAPResultSuccess, nil
+}
+
+// hasOverlay reports whether any backend besides this one could hold local
+// records. Without one there are no checks of ours to bypass.
+func (h ldapHandler) hasOverlay() bool {
+	return h.handlers.Count == nil || *h.handlers.Count > 0
 }
 
 func (h ldapHandler) Search(boundDN string, searchReq ldap.SearchRequest, conn net.Conn) (result ldap.ServerSearchResult, err error) {

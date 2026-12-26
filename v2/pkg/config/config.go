@@ -20,6 +20,7 @@ type (
 		Database                  string // For Database backends only
 		GroupWithSearchCapability string // For PamLinux backend only
 		AnonymousDSE              bool   // For Config and Database backends only
+		RequireLocalRecord        bool   // For LDAP backend only: refuse users no other backend holds a record of
 	}
 
 	Helper struct {

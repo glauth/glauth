@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -378,6 +379,13 @@ func handleLegacyConfig(cfg *config.Config) (*config.Config, error) {
 	}
 	return cfg, nil
 }
+
+// holdsLocalRecords reports whether a backend can be asked for its users. LDAP
+// and ownCloud backends only pass requests on.
+func holdsLocalRecords(backend config.Backend) bool {
+	return backend.Datastore != "ldap" && backend.Datastore != "owncloud"
+}
+
 func validateConfig(cfg *config.Config) (*config.Config, error) {
 
 	if !cfg.LDAP.Enabled && !cfg.LDAPS.Enabled {
@@ -470,6 +478,12 @@ func validateConfig(cfg *config.Config) (*config.Config, error) {
 		case "embed":
 		default:
 			return cfg, fmt.Errorf("invalid backend %s - must be 'config', 'ldap', 'owncloud', 'plugin' or 'embed", cfg.Backends[i].Datastore)
+		}
+
+		// Only the first backend answers binds, and the records come from the
+		// others. Anywhere else this would protect nothing, or lock everyone out.
+		if cfg.Backends[i].RequireLocalRecord && (i != 0 || cfg.Backends[i].Datastore != "ldap" || !slices.ContainsFunc(cfg.Backends[1:], holdsLocalRecords)) {
+			return cfg, fmt.Errorf("invalid use of 'requirelocalrecord' on backend %d (%s) - it only works on an 'ldap' backend that comes first and is followed by a backend holding the local records", i+1, cfg.Backends[i].Datastore)
 		}
 	}
 
