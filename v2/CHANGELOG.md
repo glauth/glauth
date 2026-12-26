@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.5.6](https://github.com/glauth/glauth/compare/GLAuth-v2.5.5...GLAuth-v2.5.6) (2026-12-26)
+
+
+### Bug Fixes
+
+* apply the disabled flag of SQL users on the LDAP proxy ([d5cc21e](https://github.com/glauth/glauth/commit/d5cc21ec66edbcefacd5de58d6a2fa48cc0adf1e))
+* count wrong OTP codes as failed binds ([a065144](https://github.com/glauth/glauth/commit/a0651446ece0b24d529b6c78d7611568748ccd71))
+* enforce Yubikey-only second factors on the LDAP proxy bind path ([81528a4](https://github.com/glauth/glauth/commit/81528a4817d0b409b0e314a98f1fed2f6ab7f5ac))
+* limit the size and nesting of LDAP requests ([34a6a04](https://github.com/glauth/glauth/commit/34a6a048853841f10a862162316102553fe79bfd))
+* match equivalent spellings of a bind name to the same local record ([c107b86](https://github.com/glauth/glauth/commit/c107b8632718984a8b0a143028d717be207a45b1))
+* refuse a bind with a name and an empty password on the LDAP proxy ([8e6aad2](https://github.com/glauth/glauth/commit/8e6aad2c24ade0f2502ccddb6ca3da992cb9eec2))
+* remove command-line arguments from the /debug/vars endpoint ([bd747b6](https://github.com/glauth/glauth/commit/bd747b6ad8543e4db72a217be8a73103c81d8296))
+* stop concurrent binds from crashing the failed-bind limiter ([c5249d4](https://github.com/glauth/glauth/commit/c5249d4bc5861c6651c8ba168ae38b2fd4f8b091))
+* stop printing the configuration when it is loaded from a directory ([29fb729](https://github.com/glauth/glauth/commit/29fb729f5995dce10aa6585e45e034f3a3f22933))
+
 ## [2.5.5](https://github.com/glauth/glauth/compare/GLAuth-v2.5.4...GLAuth-v2.5.5) (2026-11-21)
 
 
