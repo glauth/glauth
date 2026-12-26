@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -304,28 +305,34 @@ type LDAPOpsHandler interface {
 	FindPosixGroups(ctx context.Context, hierarchy string) (entrylist []*ldap.Entry, err error)
 }
 
-type failedBind struct {
-	ts time.Time
-}
-
 type sourceInfo struct {
 	lastSeen  time.Time
-	failures  chan failedBind
+	failures  []time.Time
 	waitUntil time.Time
 }
 
-type LDAPOpsHelper struct {
+// bindLimiter tracks sources that recently failed to bind. Every connection
+// has its own goroutine, so all access goes through the lock: unsynchronized
+// map access is a fatal error that no recover() can catch
+// (GHSA-q4p3-535j-qv7p).
+type bindLimiter struct {
+	sync.Mutex
 	sources     map[string]*sourceInfo
 	nextPruning time.Time
+}
+
+// LDAPOpsHelper is copied into every handler; the limiter is a pointer so that
+// all the copies share one.
+type LDAPOpsHelper struct {
+	limiter *bindLimiter
 
 	tracer trace.Tracer
 }
 
 func NewLDAPOpsHelper(tracer trace.Tracer) LDAPOpsHelper {
 	helper := LDAPOpsHelper{
-		sources:     make(map[string]*sourceInfo),
-		nextPruning: time.Now(),
-		tracer:      tracer,
+		limiter: &bindLimiter{sources: make(map[string]*sourceInfo)},
+		tracer:  tracer,
 	}
 	return helper
 }
@@ -1041,24 +1048,20 @@ func (l LDAPOpsHelper) isInTimeout(ctx context.Context, handler LDAPOpsHandler, 
 		return false
 	}
 
-	remoteAddr := l.getAddr(ctx, conn)
-	now := time.Now()
-	info, ok := l.sources[remoteAddr]
+	l.limiter.Lock()
+	defer l.limiter.Unlock()
+
+	// Only a failed bind creates an entry, so clients that merely connect
+	// cannot grow the table.
+	info, ok := l.limiter.sources[l.getAddr(ctx, conn)]
 	if !ok {
-		l.sources[remoteAddr] = &sourceInfo{
-			lastSeen:  now,
-			failures:  make(chan failedBind, cfg.Behaviors.NumberOfFailedBinds),
-			waitUntil: now,
-		}
 		return false
 	}
 	// update so that this source does not get pruned
+	now := time.Now()
 	info.lastSeen = now
 	// if we are in a time out...
-	if cfg.Behaviors.LimitFailedBinds && info.waitUntil.After(now) {
-		return true
-	}
-	return false
+	return info.waitUntil.After(now)
 }
 
 func (l LDAPOpsHelper) maybePutInTimeout(ctx context.Context, handler LDAPOpsHandler, conn net.Conn, noteFailure bool) bool {
@@ -1070,36 +1073,43 @@ func (l LDAPOpsHelper) maybePutInTimeout(ctx context.Context, handler LDAPOpsHan
 		return false
 	}
 
+	l.limiter.Lock()
+	defer l.limiter.Unlock()
+
 	remoteAddr := l.getAddr(ctx, conn)
 	now := time.Now()
-	info, _ := l.sources[remoteAddr]
 	// if we have a failed bind...
 	if noteFailure {
-		info.failures <- failedBind{ts: time.Now()}
+		info, ok := l.limiter.sources[remoteAddr]
+		if !ok {
+			info = &sourceInfo{}
+			l.limiter.sources[remoteAddr] = info
+		}
+		info.lastSeen = now
+		info.failures = append(info.failures, now)
 		// if we now have 3 failed binds in a row
-		if len(info.failures) == cfg.Behaviors.NumberOfFailedBinds {
-			// we cannot have more than 3 failed binds in our channel so pop the oldest one
-			pruned := <-info.failures
+		if len(info.failures) >= cfg.Behaviors.NumberOfFailedBinds {
+			// we cannot have more than 3 failed binds in our list so pop the oldest one
+			oldest := info.failures[0]
+			info.failures = info.failures[1:]
 			// if we have 3 failed bind in a row in less than 3 seconds
-			if pruned.ts.Add(cfg.Behaviors.PeriodOfFailedBinds * time.Second).After(now) {
+			if oldest.Add(cfg.Behaviors.PeriodOfFailedBinds * time.Second).After(now) {
 				// we will wait for 'n' seconds no matter what happens next
-				info.waitUntil = time.Now().Add(cfg.Behaviors.BlockFailedBindsFor * time.Second)
+				info.waitUntil = now.Add(cfg.Behaviors.BlockFailedBindsFor * time.Second)
 				// purge our failure queue until we resume accepting operations
-				for len(info.failures) > 0 {
-					<-info.failures
-				}
+				info.failures = nil
 			}
 		}
 	}
 	// Prune old IPs
 	// TODO We should ensure that the time between prunings is bigger than the time to determine rapid failed binds
-	if l.nextPruning.Before(now) {
-		for sourceIP, sourceInfo := range l.sources {
+	if l.limiter.nextPruning.Before(now) {
+		for sourceIP, sourceInfo := range l.limiter.sources {
 			if sourceInfo.lastSeen.Add(cfg.Behaviors.PruneSourcesOlderThan * time.Second).Before(now) {
-				delete(l.sources, sourceIP)
+				delete(l.limiter.sources, sourceIP)
 			}
 		}
-		l.nextPruning = time.Now().Add(cfg.Behaviors.PruneSourceTableEvery * time.Second)
+		l.limiter.nextPruning = now.Add(cfg.Behaviors.PruneSourceTableEvery * time.Second)
 	}
 	return false
 }
