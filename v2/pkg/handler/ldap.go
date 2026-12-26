@@ -126,6 +126,14 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 
 	h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind request")
 
+	// A DN with an empty password asks for an anonymous session. An upstream
+	// that grants it has not authenticated the named user, so its success must
+	// not be relayed as theirs (RFC 4513 5.1.2, GHSA-668m-rr42-c47q).
+	if isUnauthenticatedSimpleBind(bindDN, bindSimplePw) {
+		h.log.Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("unauthenticated bind rejected")
+		return ldap.LDAPResultUnwillingToPerform, nil
+	}
+
 	//	if h.helper != nil {
 	if true {
 
