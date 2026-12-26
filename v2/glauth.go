@@ -279,6 +279,11 @@ func parseArgs() error {
 		return err
 	}
 
+	// The web API serves expvar's /debug/vars without authentication, and that
+	// publishes os.Args: -K and -S would hand out the AWS credentials
+	// (GHSA-c2gp-cp66-qxvr). Everything needed is in args by now.
+	os.Args = os.Args[:1]
+
 	return nil
 }
 
