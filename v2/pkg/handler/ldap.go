@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/GeertJohan/yubigo"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/trace"
 
@@ -22,7 +23,6 @@ import (
 	"github.com/glauth/glauth/v2/pkg/config"
 	"github.com/glauth/glauth/v2/pkg/stats"
 	"github.com/glauth/ldap"
-	"github.com/pquerna/otp/totp"
 )
 
 // global matcher
@@ -38,6 +38,8 @@ type ldapHandler struct {
 	servers  []ldapBackend
 	helper   Handler
 	attm     *regexp.Regexp
+
+	yubikeyAuth *yubigo.YubiAuth
 
 	monitor monitoring.MonitorInterface
 	tracer  trace.Tracer
@@ -80,6 +82,8 @@ func NewLdapHandler(opts ...Option) Handler {
 		attm:     ldapattributematcher,
 		monitor:  options.Monitor,
 		tracer:   options.Tracer,
+
+		yubikeyAuth: options.YubiAuth,
 	}
 	// parse LDAP URLs
 	for _, ldapurl := range handler.backend.Servers {
@@ -147,15 +151,10 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 				h.log.Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind attempt on disabled account")
 				return ldap.LDAPResultInvalidCredentials, nil
 			}
-			if len(user.OTPSecret) == 0 {
-				validotp = true
-			} else {
-				if len(bindSimplePw) > 6 {
-					otp := bindSimplePw[len(bindSimplePw)-6:]
-					bindSimplePw = bindSimplePw[:len(bindSimplePw)-6]
-					validotp = totp.Validate(otp, user.OTPSecret)
-				}
-			}
+			// Enforce the local record's second factor before the password is
+			// forwarded upstream. A Yubikey-only record used to be waived here
+			// because only OTPSecret was checked (GHSA-f72g-m968-87pr).
+			validotp, bindSimplePw = checkSecondFactor(user, bindSimplePw, h.yubikeyAuth)
 		}
 
 		if !validotp {

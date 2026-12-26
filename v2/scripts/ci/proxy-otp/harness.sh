@@ -132,5 +132,21 @@ else
 fi
 
 echo
+echo "=== topology E: proxy overlay sets a Yubikey-only factor (GHSA-f72g, port 13910) ==="
+start "$D/upstreamE.cfg" 13909 "$D/proxyE.cfg" 13910 E
+YK="cn=ykuser,ou=superheros,dc=glauth,dc=com"
+PLAIN="cn=plainuser,ou=superheros,dc=glauth,dc=com"
+# Self-check: a factorless overlay user must still bind with the upstream
+# password, otherwise the denials below prove nothing.
+if [ "$(bind 13910 "$PLAIN" "$PASS")" != "ok" ]; then
+  echo "  FATAL: harness invalid - factorless overlay user denied with correct password"
+  tail -12 "$LOGS/px-E.log"; invalid=1
+else
+  try 13910 "control: factorless overlay user + password"   ok   "$PLAIN" "$PASS"
+  try 13910 "BYPASS: yubikey-only user + password only"     deny "$YK"    "$PASS"
+  try 13910 "negative: yubikey-only user + wrong password"  deny "$YK"    "wrongpw"
+fi
+
+echo
 echo "  $pass passed, $fail failed"
 [ "$invalid" -eq 0 ] && [ "$fail" -eq 0 ]

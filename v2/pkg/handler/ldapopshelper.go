@@ -196,10 +196,13 @@ func findLocalRecord(ctx context.Context, handlers HandlerWrapper, candidates []
 			if candidateUser.Disabled {
 				return candidateUser, true, nil
 			}
-			// Otherwise prefer a factor-bearing record over a bare one. We do
+			// Otherwise prefer a record that carries a second factor - TOTP or
+			// Yubikey - over a bare one, so a spelling that resolves to a
+			// factorless record cannot waive a factor another spelling would
+			// have enforced (GHSA-hx8m-chmx-x2j3, GHSA-f72g-m968-87pr). We do
 			// not stop at the first factor-bearing match: a later candidate may
 			// still be disabled, and that has to win.
-			if !found || (len(user.OTPSecret) == 0 && len(candidateUser.OTPSecret) > 0) {
+			if !found || (!hasSecondFactor(user) && hasSecondFactor(candidateUser)) {
 				user, found = candidateUser, true
 			}
 		}
@@ -327,6 +330,44 @@ type LDAPOpsHelper struct {
 	limiter *bindLimiter
 
 	tracer trace.Tracer
+}
+
+// hasSecondFactor reports whether a local record configures any second factor.
+func hasSecondFactor(user config.User) bool {
+	return len(user.OTPSecret) > 0 || len(user.Yubikey) > 0
+}
+
+// checkSecondFactor reports whether the local record's second factor is
+// satisfied by the trailing characters of the bind password, and returns the
+// password with those characters removed so the rest can be checked (the proxy
+// forwards that remainder upstream). A record with neither a Yubikey nor a TOTP
+// secret has no second factor of ours and is accepted: the deliberate waiver.
+//
+// ponytail: LDAPOpsHelper.Bind keeps its own inline copy of this. There it is
+// interleaved with app-password handling (an untouchedBindSimplePw captured
+// between the two strips) that the proxy path does not have, and the Yubikey
+// branch cannot be unit-tested (concrete yubigo verifier), so the tested auth
+// path is left untouched here rather than refactored under a security fix.
+func checkSecondFactor(user config.User, bindPw string, yubiAuth *yubigo.YubiAuth) (validotp bool, strippedPw string) {
+	validotp = len(user.Yubikey) == 0 && len(user.OTPSecret) == 0
+
+	if len(user.Yubikey) > 0 && yubiAuth != nil && len(bindPw) > 44 {
+		otp := bindPw[len(bindPw)-44:]
+		bindPw = bindPw[:len(bindPw)-44]
+		if user.Yubikey == otp[0:12] {
+			if _, ok, _ := yubiAuth.Verify(otp); ok {
+				validotp = true
+			}
+		}
+	}
+
+	if len(user.OTPSecret) > 0 && !validotp && len(bindPw) > 6 {
+		otp := bindPw[len(bindPw)-6:]
+		bindPw = bindPw[:len(bindPw)-6]
+		validotp = totp.Validate(otp, user.OTPSecret)
+	}
+
+	return validotp, bindPw
 }
 
 func NewLDAPOpsHelper(tracer trace.Tracer) LDAPOpsHelper {

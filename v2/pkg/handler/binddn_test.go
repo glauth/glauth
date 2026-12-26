@@ -319,6 +319,19 @@ func TestFindLocalRecord(t *testing.T) {
 		}
 	})
 
+	t.Run("a Yubikey-only record beats an earlier factorless one", func(t *testing.T) {
+		// A factor is a Yubikey as much as a TOTP secret. A spelling that
+		// resolves factorless must not win over one that resolves to a
+		// Yubikey-only record, or the factor is waived (GHSA-f72g-m968-87pr).
+		bare := config.User{Name: "alice@corp.example"}
+		yubi := config.User{Name: "alice", Yubikey: "ccccccbtbhtb"}
+		candidates := []bindDNCandidate{{name: "alice@corp.example"}, {name: "alice"}}
+		user, found, err := findLocalRecord(ctx, wrap(finderFor(bare, yubi)), candidates)
+		if err != nil || !found || user.Yubikey == "" {
+			t.Fatalf("user=%+v found=%v err=%v, want the Yubikey-only record", user, found, err)
+		}
+	})
+
 	t.Run("a disabled candidate wins over an earlier enabled record", func(t *testing.T) {
 		// A multi-valued RDN such as cn=enabled+uid=disabled yields both
 		// spellings as candidates; the disabled one must win so the Bind guard

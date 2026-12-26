@@ -131,6 +131,7 @@ func NewServer(opts ...Option) (*LdapSvc, error) {
 				handler.Handlers(allHandlers),
 				handler.Logger(&s.log),
 				handler.Helper(helper),
+				handler.YubiAuth(s.yubiAuth),
 				handler.Monitor(s.monitor),
 				handler.Tracer(s.tracer),
 			)
