@@ -201,24 +201,25 @@ func (h databaseHandler) FindUser(ctx context.Context, userName string, searchBy
 		&user.UIDNumber, &user.PrimaryGroup, &user.PassBcrypt, &user.PassSHA256, &user.OTPSecret, &user.Yubikey, &disabled)
 	if err == nil {
 		user.Disabled = h.intToBool(disabled)
-		if !user.Disabled {
-			found = true
+		// A disabled user is still a user: callers have to see the record to
+		// refuse it. Reported as absent, the LDAP proxy took them for someone we
+		// hold no record for and waived every check (GHSA-2xm6-24cj-jh9x).
+		found = true
 
-			if !h.cfg.Behaviors.IgnoreCapabilities {
-				capability := config.Capability{}
-				rows, err := h.database.cnx.QueryContext(ctx, fmt.Sprintf(`
+		if !h.cfg.Behaviors.IgnoreCapabilities {
+			capability := config.Capability{}
+			rows, err := h.database.cnx.QueryContext(ctx, fmt.Sprintf(`
 				SELECT c.action,c.object
 				FROM capabilities c WHERE userid=%s`,
-					h.sqlBackend.GetPrepareSymbol()), user.UIDNumber)
-				if err == nil {
-					// Only once the query is known to have succeeded: rows is
-					// nil otherwise, and closing it would panic.
-					defer rows.Close()
-					for rows.Next() {
-						err := rows.Scan(&capability.Action, &capability.Object)
-						if err == nil {
-							user.Capabilities = append(user.Capabilities, capability)
-						}
+				h.sqlBackend.GetPrepareSymbol()), user.UIDNumber)
+			if err == nil {
+				// Only once the query is known to have succeeded: rows is
+				// nil otherwise, and closing it would panic.
+				defer rows.Close()
+				for rows.Next() {
+					err := rows.Scan(&capability.Action, &capability.Object)
+					if err == nil {
+						user.Capabilities = append(user.Capabilities, capability)
 					}
 				}
 			}

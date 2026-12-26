@@ -677,6 +677,10 @@ func (l LDAPOpsHelper) searchCheckBindDN(ctx context.Context, h LDAPOpsHandler, 
 	if ldapcode != ldap.LDAPResultSuccess {
 		return "", nil, ldapcode
 	}
+	// The account may have been disabled since this connection was bound.
+	if boundUser.Disabled {
+		return "", nil, ldap.LDAPResultInvalidCredentials
+	}
 	// What if this user was bound using their UPN? We still want to enforce baseDN etc so we
 	// have to rewire them to their original DN which is of course a waste of cycles.
 	// TODO Down the road we would want to perform lightweight memoization of DNs to UPNs
