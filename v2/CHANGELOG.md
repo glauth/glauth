@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.5.7](https://github.com/glauth/glauth/compare/GLAuth-v2.5.6...GLAuth-v2.5.7) (2026-12-26)
+
+
+### Bug Fixes
+
+* **plugins:** honor the backend sshkeyattr setting in the SQL handlers ([#503](https://github.com/glauth/glauth/issues/503)) ([a79491a](https://github.com/glauth/glauth/commit/a79491a1f4a978734265f21b56085e47c9050bfd))
+
 ## [2.5.6](https://github.com/glauth/glauth/compare/GLAuth-v2.5.5...GLAuth-v2.5.6) (2026-12-26)
 
 
