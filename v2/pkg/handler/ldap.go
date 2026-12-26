@@ -41,6 +41,10 @@ type ldapHandler struct {
 
 	yubikeyAuth *yubigo.YubiAuth
 
+	// Only used to limit guesses at the second factor
+	cfg       *config.Config
+	ldohelper LDAPOpsHelper
+
 	monitor monitoring.MonitorInterface
 	tracer  trace.Tracer
 }
@@ -84,6 +88,9 @@ func NewLdapHandler(opts ...Option) Handler {
 		tracer:   options.Tracer,
 
 		yubikeyAuth: options.YubiAuth,
+
+		cfg:       options.Config,
+		ldohelper: options.LDAPHelper,
 	}
 	// parse LDAP URLs
 	for _, ldapurl := range handler.backend.Servers {
@@ -112,6 +119,10 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 			time.Since(start).Seconds(),
 		)
 	}()
+
+	if h.ldohelper.isInTimeout(ctx, h.cfg, conn) {
+		return ldap.LDAPResultUnwillingToPerform, nil
+	}
 
 	h.log.Debug().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind request")
 
@@ -159,7 +170,15 @@ func (h ldapHandler) Bind(bindDN, bindSimplePw string, conn net.Conn) (result ld
 
 		if !validotp {
 			h.log.Debug().Msg(fmt.Sprintf("Bind Error: invalid OTP token as %s from %s", bindDN, conn.RemoteAddr().String()))
-			return ldap.LDAPResultInvalidCredentials, nil
+			// The upstream never sees this attempt, so only we can limit it
+			// (GHSA-v5mw-mwmj-5wgm). Wrong passwords stay the upstream's concern.
+			return h.ldohelper.failedBind(ctx, h.cfg, conn), nil
+		}
+
+		// Binds sent in parallel all pass the check at the top. Check again, so
+		// that a burst of guesses does not reveal which code was right.
+		if h.ldohelper.isInTimeout(ctx, h.cfg, conn) {
+			return ldap.LDAPResultUnwillingToPerform, nil
 		}
 	}
 

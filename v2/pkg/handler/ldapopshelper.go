@@ -386,9 +386,17 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.Bind")
 	defer span.End()
 
-	if l.isInTimeout(ctx, h, conn) {
+	if l.isInTimeout(ctx, h.GetCfg(), conn) {
 		return ldap.LDAPResultUnwillingToPerform, nil
 	}
+	// Binds sent in parallel all pass the check above. Check again before one
+	// is told that it succeeded, so that a burst gains nothing.
+	defer func() {
+		if resultCode == ldap.LDAPResultSuccess && bindDN != "" && l.isInTimeout(ctx, h.GetCfg(), conn) {
+			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("Bind refused: too many failed binds from this source in the meantime")
+			resultCode = ldap.LDAPResultUnwillingToPerform
+		}
+	}()
 
 	bindDN = strings.ToLower(bindDN)
 
@@ -491,7 +499,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		err := user.PassAppCustom(user, untouchedBindSimplePw)
 		if err != nil {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Str("error", err.Error()).Msg("Attempt to bind app custom auth failed")
-			return ldap.LDAPResultInvalidCredentials, nil
+			return l.failedBind(ctx, h.GetCfg(), conn), nil
 		}
 
 		stats.Frontend.Add("bind_successes", 1)
@@ -499,10 +507,18 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		return ldap.LDAPResultSuccess, nil
 	}
 
+	// A blocked source gets the same answer, just as fast, for a right and a
+	// wrong code. The password check below would take noticeably longer.
+	if l.isInTimeout(ctx, h.GetCfg(), conn) {
+		return ldap.LDAPResultUnwillingToPerform, nil
+	}
+
 	// Then ensure the OTP is valid before checking
 	if !validotp {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid OTP token")
-		return ldap.LDAPResultInvalidCredentials, nil
+		// Count it like a wrong password, or whoever knows the password can try
+		// codes until one fits (GHSA-v5mw-mwmj-5wgm).
+		return l.failedBind(ctx, h.GetCfg(), conn), nil
 	}
 
 	// Reaching this point without a configured primary password verifier must
@@ -510,8 +526,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 	// custom authentication return above when they succeed.
 	if user.PassBcrypt == "" && user.PassSHA256 == "" {
 		h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
-		l.maybePutInTimeout(ctx, h, conn, true)
-		return ldap.LDAPResultInvalidCredentials, nil
+		return l.failedBind(ctx, h.GetCfg(), conn), nil
 	}
 
 	// Now, check the pasword hash
@@ -523,8 +538,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		}
 		if bcrypt.CompareHashAndPassword(decoded, []byte(bindSimplePw)) != nil {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
-			l.maybePutInTimeout(ctx, h, conn, true)
-			return ldap.LDAPResultInvalidCredentials, nil
+			return l.failedBind(ctx, h.GetCfg(), conn), nil
 		}
 	}
 	if user.PassSHA256 != "" {
@@ -532,8 +546,7 @@ func (l LDAPOpsHelper) Bind(ctx context.Context, h LDAPOpsHandler, bindDN, bindS
 		hash.Write([]byte(bindSimplePw))
 		if user.PassSHA256 != hex.EncodeToString(hash.Sum(nil)) {
 			h.GetLog().Info().Str("binddn", bindDN).Str("src", conn.RemoteAddr().String()).Msg("invalid credentials")
-			l.maybePutInTimeout(ctx, h, conn, true)
-			return ldap.LDAPResultInvalidCredentials, nil
+			return l.failedBind(ctx, h.GetCfg(), conn), nil
 		}
 	}
 
@@ -561,7 +574,7 @@ func (l LDAPOpsHelper) Search(ctx context.Context, h LDAPOpsHandler, bindDN stri
 	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.Search")
 	defer span.End()
 
-	if l.isInTimeout(ctx, h, conn) {
+	if l.isInTimeout(ctx, h.GetCfg(), conn) {
 		return ldap.ServerSearchResult{ResultCode: ldap.LDAPResultUnwillingToPerform}, fmt.Errorf("Source is in a timeout")
 	}
 
@@ -1080,14 +1093,13 @@ func (l LDAPOpsHelper) collectRequestedAttributesBack(ctx context.Context, attrs
 }
 
 // return true if we should not process the current operation
-func (l LDAPOpsHelper) isInTimeout(ctx context.Context, handler LDAPOpsHandler, conn net.Conn) bool {
-	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.isInTimeout")
-	defer span.End()
-
-	cfg := handler.GetCfg()
-	if !cfg.Behaviors.LimitFailedBinds {
+func (l LDAPOpsHelper) isInTimeout(ctx context.Context, cfg *config.Config, conn net.Conn) bool {
+	if cfg == nil || !cfg.Behaviors.LimitFailedBinds {
 		return false
 	}
+
+	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.isInTimeout")
+	defer span.End()
 
 	l.limiter.Lock()
 	defer l.limiter.Unlock()
@@ -1105,14 +1117,24 @@ func (l LDAPOpsHelper) isInTimeout(ctx context.Context, handler LDAPOpsHandler, 
 	return info.waitUntil.After(now)
 }
 
-func (l LDAPOpsHelper) maybePutInTimeout(ctx context.Context, handler LDAPOpsHandler, conn net.Conn, noteFailure bool) bool {
-	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.maybePutInTimeout")
-	defer span.End()
+// failedBind counts a failed bind and returns the result to send. Once the
+// source is blocked, that no longer says whether the credentials were right.
+func (l LDAPOpsHelper) failedBind(ctx context.Context, cfg *config.Config, conn net.Conn) ldap.LDAPResultCode {
+	if l.maybePutInTimeout(ctx, cfg, conn, true) {
+		return ldap.LDAPResultUnwillingToPerform
+	}
+	return ldap.LDAPResultInvalidCredentials
+}
 
-	cfg := handler.GetCfg()
-	if !cfg.Behaviors.LimitFailedBinds {
+// maybePutInTimeout returns true if the source was blocked already, in which
+// case the failure is not counted again.
+func (l LDAPOpsHelper) maybePutInTimeout(ctx context.Context, cfg *config.Config, conn net.Conn, noteFailure bool) bool {
+	if cfg == nil || !cfg.Behaviors.LimitFailedBinds {
 		return false
 	}
+
+	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.maybePutInTimeout")
+	defer span.End()
 
 	l.limiter.Lock()
 	defer l.limiter.Unlock()
@@ -1127,6 +1149,9 @@ func (l LDAPOpsHelper) maybePutInTimeout(ctx context.Context, handler LDAPOpsHan
 			l.limiter.sources[remoteAddr] = info
 		}
 		info.lastSeen = now
+		if info.waitUntil.After(now) {
+			return true
+		}
 		info.failures = append(info.failures, now)
 		// if we now have 3 failed binds in a row
 		if len(info.failures) >= cfg.Behaviors.NumberOfFailedBinds {
