@@ -722,7 +722,7 @@ func (l LDAPOpsHelper) Search(ctx context.Context, h LDAPOpsHandler, bindDN stri
 	if !strings.HasSuffix(bindDN, fmt.Sprintf(",%s", baseDN)) {
 		return ldap.ServerSearchResult{ResultCode: ldap.LDAPResultInsufficientAccessRights}, fmt.Errorf("Search Error: BindDN %s not in our BaseDN %s", bindDN, h.GetBackend().BaseDN)
 	}
-	if !strings.HasSuffix(searchBaseDN, h.GetBackend().BaseDN) {
+	if !strings.HasSuffix(searchBaseDN, baseDN) {
 		return ldap.ServerSearchResult{ResultCode: ldap.LDAPResultInsufficientAccessRights}, fmt.Errorf("Search Error: search BaseDN %s is not in our BaseDN %s", searchBaseDN, h.GetBackend().BaseDN)
 	}
 	// Unless globally ignored, we will check that a user has capabilities allowing them to perform a search in the requested BaseDN
@@ -745,17 +745,12 @@ func (l LDAPOpsHelper) Search(ctx context.Context, h LDAPOpsHandler, bindDN stri
 		return ldap.ServerSearchResult{Entries: entries, Referrals: []string{}, Controls: []ldap.Control{}, ResultCode: ldapcode}, nil
 	}
 
-	filterEntity, err := ldap.GetFilterObjectClass(searchReq.Filter)
-	if err != nil {
-		return ldap.ServerSearchResult{ResultCode: ldap.LDAPResultOperationsError}, fmt.Errorf("Search Error: error parsing filter: %s", searchReq.Filter)
-	}
-
-	switch entries, ldapcode := l.searchMaybePosixGroups(ctx, h, baseDN, searchBaseDN, searchReq, filterEntity); ldapcode {
+	switch entries, ldapcode := l.searchMaybePosixGroups(ctx, h, baseDN, searchBaseDN, searchReq); ldapcode {
 	case ldap.LDAPResultSuccess:
 		return ldap.ServerSearchResult{Entries: entries, Referrals: []string{}, Controls: []ldap.Control{}, ResultCode: ldapcode}, nil
 	}
 
-	switch entries, ldapcode := l.searchMaybePosixAccounts(ctx, h, baseDN, searchBaseDN, searchReq, filterEntity); ldapcode {
+	switch entries, ldapcode := l.searchMaybePosixAccounts(ctx, h, baseDN, searchBaseDN, searchReq); ldapcode {
 	case ldap.LDAPResultSuccess:
 		stats.Frontend.Add("search_successes", 1)
 		h.GetLog().Info().Str("filter", searchReq.Filter).Msg("AP: Search OK")
@@ -964,20 +959,17 @@ func (l LDAPOpsHelper) searchMaybeTopLevelUsersNode(ctx context.Context, h LDAPO
 	return entries, ldap.LDAPResultSuccess
 }
 
-// Look up posixgroup entries, either through objectlass or parent is ou=groups or ou=users
+// Look up a posixgroup entry and what it holds: its parent is ou=groups or ou=users
 // Returns: LDAPResultSuccess, LDAPResultOther, LDAPResultOperationsError
-func (l LDAPOpsHelper) searchMaybePosixGroups(ctx context.Context, h LDAPOpsHandler, baseDN string, searchBaseDN string, searchReq ldap.SearchRequest, filterEntity string) (resultentries []*ldap.Entry, ldapresultcode ldap.LDAPResultCode) {
+func (l LDAPOpsHelper) searchMaybePosixGroups(ctx context.Context, h LDAPOpsHandler, baseDN string, searchBaseDN string, searchReq ldap.SearchRequest) (resultentries []*ldap.Entry, ldapresultcode ldap.LDAPResultCode) {
 	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.searchMaybePosixGroups")
 	defer span.End()
 
-	hierarchy := "ou=groups"
-	if filterEntity != "posixgroup" {
-		bits := strings.Split(strings.Replace(searchBaseDN, baseDN, "", 1), ",")
-		if len(bits) != 3 || (bits[1] != "ou=groups" && bits[1] != "ou=users") {
-			return nil, ldap.LDAPResultOther // OK
-		}
-		hierarchy = bits[1]
+	bits := strings.Split(strings.Replace(searchBaseDN, baseDN, "", 1), ",")
+	if len(bits) != 3 || (bits[1] != "ou=groups" && bits[1] != "ou=users") {
+		return nil, ldap.LDAPResultOther // OK
 	}
+	hierarchy := bits[1]
 	h.GetLog().Info().Str("special case", "posix groups").Msg("Search request")
 	entries := []*ldap.Entry{}
 	if searchReq.Scope == ldap.ScopeBaseObject || searchReq.Scope == ldap.ScopeWholeSubtree {
@@ -1002,18 +994,13 @@ func (l LDAPOpsHelper) searchMaybePosixGroups(ctx context.Context, h LDAPOpsHand
 }
 
 // Lookup posixaccount entries
-// Returns: LDAPResultSuccess, LDAPResultOther, LDAPResultOperationsError
-// This function ignores scopes... for now
-func (l LDAPOpsHelper) searchMaybePosixAccounts(ctx context.Context, h LDAPOpsHandler, baseDN string, searchBaseDN string, searchReq ldap.SearchRequest, filterEntity string) (resultentries []*ldap.Entry, ldapresultcode ldap.LDAPResultCode) {
+// Returns: LDAPResultSuccess, LDAPResultOperationsError
+// This function ignores scopes... for now. The LDAP library applies the filter.
+func (l LDAPOpsHelper) searchMaybePosixAccounts(ctx context.Context, h LDAPOpsHandler, baseDN string, searchBaseDN string, searchReq ldap.SearchRequest) (resultentries []*ldap.Entry, ldapresultcode ldap.LDAPResultCode) {
 	ctx, span := l.tracer.Start(ctx, "handler.LDAPOpsHelper.searchMaybePosixAccounts")
 	defer span.End()
 
-	switch filterEntity {
-	case "posixaccount", "shadowaccount", "":
-		h.GetLog().Info().Str("default case", filterEntity).Msg("Search request")
-	default:
-		return nil, ldap.LDAPResultOther // OK
-	}
+	h.GetLog().Info().Str("default case", "posix accounts").Msg("Search request")
 
 	// FixUp: we may be in the process of browsing users from a group ou
 	hierarchyString := ""
@@ -1027,12 +1014,7 @@ func (l LDAPOpsHelper) searchMaybePosixAccounts(ctx context.Context, h LDAPOpsHa
 	}
 
 	// Filter out entries, that are not in the search base dn
-	entries := []*ldap.Entry{}
-	for _, e := range unscopedEntries {
-		if strings.HasSuffix(e.DN, searchBaseDN) {
-			entries = append(entries, e)
-		}
-	}
+	entries := l.preFilterEntries(ctx, searchBaseDN, unscopedEntries)
 
 	stats.Frontend.Add("search_successes", 1)
 	h.GetLog().Info().Str("filter", searchReq.Filter).Msg("AP: Account Search OK")
@@ -1080,7 +1062,8 @@ func (l LDAPOpsHelper) topLevelUsersNode(ctx context.Context, searchBaseDN strin
 func (l LDAPOpsHelper) preFilterEntries(ctx context.Context, searchBaseDN string, entries []*ldap.Entry) (resultentries []*ldap.Entry) {
 	filteredEntries := []*ldap.Entry{}
 	for _, entry := range entries {
-		if strings.HasSuffix(entry.DN, searchBaseDN) {
+		// searchBaseDN is lowercase, names in the configuration may not be
+		if strings.HasSuffix(strings.ToLower(entry.DN), searchBaseDN) {
 			filteredEntries = append(filteredEntries, entry)
 		}
 	}
@@ -1162,7 +1145,7 @@ func (l LDAPOpsHelper) checkCapability(ctx context.Context, user config.User, ac
 	for _, capability := range user.Capabilities {
 		if capability.Action == action {
 			for _, object := range objects {
-				if capability.Object == object {
+				if strings.EqualFold(capability.Object, object) {
 					return true
 				}
 			}
